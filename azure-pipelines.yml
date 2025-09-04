@@ -1,0 +1,157 @@
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  # Azure basics
+  azureServiceConnection: "ADO-Connection"
+  location: "uksouth"
+  rgName: "NewResourceGroup"
+  appName: "Web1-app-KM"
+
+  # Terraform state (edit tfStateSa to be globally unique)
+  tfStateRg: "rg-tfstate-km"
+  tfStateSa: "tfstatekm1234"
+  tfStateContainer: "tfstate"
+  tfStateKey: "$(appName).tfstate"
+
+  # Build output
+  buildConfig: "Release"
+  publishDir: "$(Build.ArtifactStagingDirectory)/publish"
+  packagePath: "$(Build.ArtifactStagingDirectory)/drop/drop.zip"
+
+stages:
+  # ---------- Stage 1: Provision infra with Terraform ----------
+  - stage: Terraform
+    displayName: "Provision Azure App Service with Terraform"
+    jobs:
+      - job: tf_apply
+        displayName: "Terraform init/plan/apply"
+        pool:
+          name: Default
+        steps:
+          - checkout: self
+
+          # Optional: install Terraform on Linux agents (skips if already installed)
+          - script: |
+              set -e
+              if ! command -v terraform >/dev/null 2>&1; then
+                echo "Installing Terraform..."
+                curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o tf.zip
+                unzip tf.zip
+                sudo mv terraform /usr/local/bin/
+                terraform -version
+              else
+                echo "Terraform already installed:"
+                terraform -version
+              fi
+            displayName: "Install Terraform (if needed)"
+
+          # Create backend and run Terraform under an authenticated Azure CLI session
+          - task: AzureCLI@2
+            displayName: "Create tfstate backend + terraform init/plan/apply"
+            inputs:
+              azureSubscription: "$(azureServiceConnection)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+
+                echo "Ensuring tfstate resource group and storage account exist..."
+                az group create -n "$(tfStateRg)" -l "$(location)" >/dev/null
+
+                # Storage account must be globally unique. If this fails, change tfStateSa variable and re-run.
+                if ! az storage account show -g "$(tfStateRg)" -n "$(tfStateSa)" >/dev/null 2>&1; then
+                  az storage account create \
+                    -g "$(tfStateRg)" -n "$(tfStateSa)" -l "$(location)" \
+                    --sku Standard_LRS --encryption-services blob >/dev/null
+                fi
+
+                az storage container create \
+                  --name "$(tfStateContainer)" \
+                  --account-name "$(tfStateSa)" >/dev/null
+
+                echo "Running Terraform..."
+                cd infra
+
+                terraform init \
+                  -backend-config="resource_group_name=$(tfStateRg)" \
+                  -backend-config="storage_account_name=$(tfStateSa)" \
+                  -backend-config="container_name=$(tfStateContainer)" \
+                  -backend-config="key=$(tfStateKey)"
+
+                terraform plan \
+                  -var "location=$(location)" \
+                  -var "rg_name=$(rgName)" \
+                  -var "app_name=$(appName)" \
+                  -var "dotnet_version=6.0" \
+                  -out plan.tfplan
+
+                terraform apply -auto-approve plan.tfplan
+
+                terraform output -raw webapp_url | tee $(Build.ArtifactStagingDirectory)/webapp_url.txt
+
+          - publish: $(Build.ArtifactStagingDirectory)/webapp_url.txt
+            artifact: webapp_url
+
+  # ---------- Stage 2: Build & Package the .NET app ----------
+  - stage: Build
+    displayName: "Build & Package app"
+    dependsOn: Terraform
+    jobs:
+      - job: build
+        pool:
+          name: Default
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: "Install .NET 6 SDK"
+            inputs:
+              packageType: "sdk"
+              version: "6.x"
+
+          - script: |
+              set -e
+              cd src/Web1
+              dotnet restore
+              dotnet build --configuration "$(buildConfig)"
+              dotnet publish --configuration "$(buildConfig)" --output "$(publishDir)"
+            displayName: "Build & Publish"
+
+          - task: ArchiveFiles@2
+            displayName: "Create deployment zip"
+            inputs:
+              rootFolderOrFile: "$(publishDir)"
+              includeRootFolder: false
+              archiveType: "zip"
+              archiveFile: "$(packagePath)"
+              replaceExistingArchive: true
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish artifact"
+            inputs:
+              pathToPublish: "$(Build.ArtifactStagingDirectory)/drop"
+              artifactName: "drop"
+              publishLocation: "Container"
+
+  # ---------- Stage 3: Deploy to Azure Web App ----------
+  - stage: Deploy
+    displayName: "Deploy to Azure Web App"
+    dependsOn: Build
+    jobs:
+      - job: deploy
+        pool:
+          name: Default
+        steps:
+          - download: current
+            artifact: drop
+
+          - task: AzureWebApp@1
+            displayName: "Deploy zip to Web App"
+            inputs:
+              azureSubscription: "$(azureServiceConnection)"
+              appType: "webAppLinux"
+              appName: "$(appName)"
+              package: "$(Pipeline.Workspace)/drop/drop.zip"
