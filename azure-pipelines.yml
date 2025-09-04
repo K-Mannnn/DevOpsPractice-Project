@@ -10,7 +10,7 @@ variables:
   rgName: "NewResourceGroup"
   appName: "Web1-app-KM"
 
-  # Terraform state (edit tfStateSa to be globally unique)
+  # Terraform state (globally unique storage account)
   tfStateRg: "rg-tfstate-km"
   tfStateSa: "tfstatekm1234"
   tfStateContainer: "tfstate"
@@ -21,12 +21,17 @@ variables:
   publishDir: "$(Build.ArtifactStagingDirectory)/publish"
   packagePath: "$(Build.ArtifactStagingDirectory)/drop/drop.zip"
 
-  # ✅ Top-level pool to avoid Azure Pipelines fallback
+  # Service Principal credentials
+  spAppId: "dd2727b7-1c2e-44d3-b042-ab4462d56b8b"
+  spPassword: "zHj8Q~LIGtH5SD.kaLd7SqBsBrpCnz60pvmt-am9"
+  spTenant: "b704bdec-8218-4302-862b-cf46eae651de"
+  spSubscription: "ec3639ab-5ac7-4dc9-bf6f-619c08eeeebd"
+
 pool:
   vmImage: 'ubuntu-latest'
 
 stages:
-  # ---------- Stage 1: Provision infra with Terraform ----------
+  # ---------- Stage 1: Terraform ----------
   - stage: Terraform
     displayName: "Provision Azure App Service with Terraform"
     jobs:
@@ -37,7 +42,6 @@ stages:
         steps:
           - checkout: self
 
-          # Optional: install Terraform on Linux agents (skips if already installed)
           - script: |
               set -e
               if ! command -v terraform >/dev/null 2>&1; then
@@ -45,16 +49,13 @@ stages:
                 curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o tf.zip
                 unzip tf.zip
                 sudo mv terraform /usr/local/bin/
-                terraform -version
-              else
-                echo "Terraform already installed:"
-                terraform -version
               fi
-            displayName: "Install Terraform (if needed)"
+              terraform -version
+            displayName: "Install Terraform if needed"
 
-          # Create backend and run Terraform under an authenticated Azure CLI session
+          # Use Service Principal environment variables
           - task: AzureCLI@2
-            displayName: "Create tfstate backend + terraform init/plan/apply"
+            displayName: "Terraform init/plan/apply using SP"
             inputs:
               azureSubscription: "$(azureServiceConnection)"
               scriptType: bash
@@ -62,19 +63,22 @@ stages:
               inlineScript: |
                 set -e
 
-                echo "Ensuring tfstate resource group and storage account exist..."
-                az group create -n "$(tfStateRg)" -l "$(location)" >/dev/null
+                # Set SP credentials for Terraform
+                export ARM_CLIENT_ID=$(spAppId)
+                export ARM_CLIENT_SECRET=$(spPassword)
+                export ARM_TENANT_ID=$(spTenant)
+                export ARM_SUBSCRIPTION_ID=$(spSubscription)
 
-                # Storage account must be globally unique. If this fails, change tfStateSa variable and re-run.
+                echo "Ensuring tfstate resource group exists..."
+                az group create -n "$(tfStateRg)" -l "$(location)"
+
+                echo "Creating storage account if missing..."
                 if ! az storage account show -g "$(tfStateRg)" -n "$(tfStateSa)" >/dev/null 2>&1; then
-                  az storage account create \
-                    -g "$(tfStateRg)" -n "$(tfStateSa)" -l "$(location)" \
-                    --sku Standard_LRS --encryption-services blob >/dev/null
+                  az storage account create -g "$(tfStateRg)" -n "$(tfStateSa)" -l "$(location)" --sku Standard_LRS --encryption-services blob
                 fi
 
-                az storage container create \
-                  --name "$(tfStateContainer)" \
-                  --account-name "$(tfStateSa)" >/dev/null
+                echo "Creating storage container if missing..."
+                az storage container create --name "$(tfStateContainer)" --account-name "$(tfStateSa)" || true
 
                 echo "Running Terraform..."
                 cd infra
@@ -99,9 +103,9 @@ stages:
           - publish: $(Build.ArtifactStagingDirectory)/webapp_url.txt
             artifact: webapp_url
 
-  # ---------- Stage 2: Build & Package the .NET app ----------
+  # ---------- Stage 2: Build & Package ----------
   - stage: Build
-    displayName: "Build & Package app"
+    displayName: "Build & Package .NET app"
     dependsOn: Terraform
     jobs:
       - job: build
@@ -140,7 +144,7 @@ stages:
               artifactName: "drop"
               publishLocation: "Container"
 
-  # ---------- Stage 3: Deploy to Azure Web App ----------
+  # ---------- Stage 3: Deploy ----------
   - stage: Deploy
     displayName: "Deploy to Azure Web App"
     dependsOn: Build
