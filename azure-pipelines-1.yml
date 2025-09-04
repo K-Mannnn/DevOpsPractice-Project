@@ -1,0 +1,25 @@
+trigger:
+- none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  azureServiceConnection: "ADO-Connection-Manual-New"
+
+stages:
+- stage: TestAzureLogin
+  jobs:
+  - job: CheckSubscription
+    steps:
+    - task: AzureCLI@2
+      displayName: "Login to Azure and list subscriptions"
+      inputs:
+        azureSubscription: "$(azureServiceConnection)"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          echo "Logging in..."
+          az account show
+          echo "Listing subscriptions..."
+          az account list --output table
