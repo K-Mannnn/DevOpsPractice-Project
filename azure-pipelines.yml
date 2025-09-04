@@ -5,7 +5,7 @@ trigger:
 
 variables:
   # Azure basics
-  azureServiceConnection: "ADO-Connection"
+  azureServiceConnection: "ADO-Connection-Manual-New"
   location: "uksouth"
   rgName: "NewResourceGroup"
   appName: "Web1-app-KM"
