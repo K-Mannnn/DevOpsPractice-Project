@@ -29,7 +29,7 @@ stages:
       - job: tf_apply
         displayName: "Terraform init/plan/apply"
         pool:
-          name: Default
+          vmImage: 'ubuntu-latest'
         steps:
           - checkout: self
 
