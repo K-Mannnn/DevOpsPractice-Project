@@ -21,6 +21,10 @@ variables:
   publishDir: "$(Build.ArtifactStagingDirectory)/publish"
   packagePath: "$(Build.ArtifactStagingDirectory)/drop/drop.zip"
 
+  # ✅ Top-level pool to avoid Azure Pipelines fallback
+pool:
+  vmImage: 'ubuntu-latest'
+
 stages:
   # ---------- Stage 1: Provision infra with Terraform ----------
   - stage: Terraform
